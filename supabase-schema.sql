@@ -1,5 +1,7 @@
 create table public.profiles (
   user_id uuid primary key references auth.users (id) on delete cascade,
+  username text constraint profiles_username_format_check
+    check (username is null or username ~ '^[a-z0-9_]{3,24}$'),
   display_name text not null default 'My collector profile'
     check (char_length(display_name) <= 40),
   currency text not null default 'USD'
@@ -7,6 +9,76 @@ create table public.profiles (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.profiles add column if not exists username text;
+
+do $$
+begin
+  if not exists (
+    select 1
+    from pg_constraint
+    where conname = 'profiles_username_format_check'
+      and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles
+      add constraint profiles_username_format_check
+      check (username is null or username ~ '^[a-z0-9_]{3,24}$');
+  end if;
+end;
+$$;
+
+create unique index if not exists profiles_username_ci_unique
+  on public.profiles (lower(username))
+  where username is not null;
+
+create or replace function public.username_is_available(p_username text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select lower(trim(coalesce(p_username, ''))) ~ '^[a-z0-9_]{3,24}$'
+    and not exists (
+      select 1
+      from public.profiles
+      where lower(username) = lower(trim(coalesce(p_username, '')))
+    );
+$$;
+
+revoke all on function public.username_is_available(text) from public, anon, authenticated;
+grant execute on function public.username_is_available(text) to anon, authenticated;
+
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into public.profiles (user_id, username, display_name)
+  values (
+    new.id,
+    nullif(lower(trim(new.raw_user_meta_data ->> 'username')), ''),
+    left(
+      coalesce(
+        nullif(trim(new.raw_user_meta_data ->> 'display_name'), ''),
+        new.email,
+        'My collector profile'
+      ),
+      40
+    )
+  )
+  on conflict (user_id) do nothing;
+  return new;
+end;
+$$;
+
+revoke all on function public.handle_new_user() from public, anon, authenticated;
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
 
 create table public.collections (
   id uuid primary key default gen_random_uuid(),

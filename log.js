@@ -51,7 +51,7 @@ function toast(msg) {
 async function loadAccount(user) {
   let { data: profile, error } = await db
     .from('profiles')
-    .select('display_name, currency')
+    .select('display_name, currency, username')
     .eq('user_id', user.id)
     .maybeSingle();
   if (error) throw error;
@@ -60,8 +60,12 @@ async function loadAccount(user) {
     const displayName = String(user.user_metadata?.display_name || user.email || 'My collector profile').slice(0, 40);
     const result = await db
       .from('profiles')
-      .insert({ user_id: user.id, display_name: displayName })
-      .select('display_name, currency')
+      .insert({
+        user_id: user.id,
+        username: user.user_metadata?.username || null,
+        display_name: displayName,
+      })
+      .select('display_name, currency, username')
       .single();
     if (result.error) throw result.error;
     profile = result.data;
@@ -107,6 +111,7 @@ async function loadAccount(user) {
     id: user.id,
     email: user.email,
     name: profile.display_name,
+    username: profile.username,
   };
   state.data = {
     profile: profile.display_name,
@@ -167,9 +172,23 @@ function setAuthMode(mode) {
   $('#authTitle').textContent = signup ? 'Create your account' : 'Log in';
   $('#authSubmit').textContent = signup ? 'Create account' : 'Log in';
   $('#nameRow').hidden = !signup;
+  f.elements['name'].disabled = !signup;
+  f.elements['name'].required = signup;
+  $('#usernameRow').hidden = !signup;
+  f.elements['username'].disabled = !signup;
+  f.elements['username'].required = signup;
+  $('#loginIdentifierRow').hidden = signup;
+  f.elements['loginIdentifier'].disabled = signup;
+  f.elements['loginIdentifier'].required = !signup;
+  $('#emailRow').hidden = !signup;
+  f.elements['email'].disabled = !signup;
+  f.elements['email'].required = signup;
   f.elements['password'].autocomplete = signup ? 'new-password' : 'current-password';
   $('#authSwitchText').textContent = signup ? 'Already have an account?' : 'New here?';
   $('#authSwitch').textContent = signup ? 'Log in' : 'Create an account';
+  $('#authHelp').textContent = signup
+    ? 'Email stays on your account, but you can log in without confirming it.'
+    : 'Use your username to log in. Older accounts can still use their email.';
   $('#authErr').textContent = '';
 }
 
@@ -188,7 +207,9 @@ $('#authForm').addEventListener('submit', async (e) => {
   const f = e.target;
   const fd = new FormData(f);
   const mode = f.dataset.mode;
-  const email = String(fd.get('email')).trim().toLowerCase();
+  const username = String(fd.get('username') || '').trim().toLowerCase();
+  const loginIdentifier = String(fd.get('loginIdentifier') || '').trim();
+  const email = String(fd.get('email') || '').trim().toLowerCase();
   const pw = String(fd.get('password'));
   const name = String(fd.get('name') || '').trim();
   const fail = (m) => ($('#authErr').textContent = m);
@@ -198,26 +219,56 @@ $('#authForm').addEventListener('submit', async (e) => {
   try {
     if (mode === 'signup') {
       if (!name) return fail('Enter your name.');
+      if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+        return fail('Use a username with 3–24 letters, numbers, or underscores.');
+      }
+      const { data: available, error: availabilityError } = await db.rpc(
+        'username_is_available',
+        { p_username: username }
+      );
+      if (availabilityError) {
+        return fail('Could not check username availability: ' + availabilityError.message);
+      }
+      if (!available) return fail('That username is already taken.');
       const { data, error } = await db.auth.signUp({
         email,
         password: pw,
-        options: { data: { display_name: name.slice(0, 40) } },
+        options: { data: { display_name: name.slice(0, 40), username } },
       });
       if (error) {
         const message = error.message || 'Could not create your account.';
+        if (message.toLowerCase().includes('profiles_username_ci_unique')) {
+          return fail('That username is already taken.');
+        }
         if (message.toLowerCase().includes('email rate limit exceeded')) {
           return fail('Supabase is temporarily limiting confirmation emails. Wait before retrying; repeated attempts will not help. For ongoing signups, configure custom SMTP in Supabase.');
         }
         return fail(message);
       }
       if (!data.session) {
-        return fail('Check your email to confirm your account, then log in.');
+        return fail('Your account was created, but email confirmation is still enabled in Supabase.');
       }
       await loadAccount(data.user);
     } else {
-      const { data, error } = await db.auth.signInWithPassword({ email, password: pw });
-      if (error) return fail(error.message);
-      await loadAccount(data.user);
+      const { data, error } = await db.functions.invoke('login-with-username', {
+        body: { username: loginIdentifier, password: pw },
+      });
+      if (error) {
+        if (error.name === 'FunctionsHttpError' && typeof error.context?.json === 'function') {
+          const response = await error.context.json();
+          return fail(response.error || 'Invalid username or password.');
+        }
+        return fail(error.message);
+      }
+      if (!data?.session?.access_token || !data.session.refresh_token) {
+        return fail('The login service returned an invalid session.');
+      }
+      const { data: session, error: sessionError } = await db.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
+      if (sessionError) return fail(sessionError.message);
+      await loadAccount(session.user);
     }
     f.reset();
     $('#authDialog').close();
@@ -276,6 +327,10 @@ function colCard(c) {
 
 function showProfile() {
   $('#pName').textContent = state.data.profile;
+  $('#pUsername').textContent = state.user.username
+    ? '@' + state.user.username
+    : 'Username not set. This account can still log in with email.';
+  $('#editUsername').textContent = state.user.username ? 'Change username' : 'Set username';
   $('#cCols').textContent = pad(state.data.cols.length);
   $('#cItems').textContent = pad(allItems().length);
   $('#pNote').textContent = flash || 'Organize your finds into collections.';
@@ -287,6 +342,48 @@ function showProfile() {
   $('#cols').innerHTML =
     state.data.cols.map(colCard).join('') + empty +
     '<a class="ccard add" href="#/new"><b>+</b><strong>Start a new collection</strong><span>Give it a name, then add your items.</span></a>';
+}
+
+$('#editUsername').addEventListener('click', () => {
+  const current = state.user.username || '';
+  const value = prompt('Username (3–24 letters, numbers, or underscores)', current);
+  if (value === null) return;
+  const username = value.trim().toLowerCase();
+  if (!/^[a-z0-9_]{3,24}$/.test(username)) {
+    toast('Use a username with 3–24 letters, numbers, or underscores.');
+    return;
+  }
+  if (username === current) return;
+  updateUsername(username);
+});
+
+async function updateUsername(username) {
+  try {
+    const { data: available, error: availabilityError } = await db.rpc(
+      'username_is_available',
+      { p_username: username }
+    );
+    if (availabilityError) {
+      toast('Could not check username availability: ' + availabilityError.message);
+      return;
+    }
+    if (!available) {
+      toast('That username is already taken.');
+      return;
+    }
+    const { error } = await db.from('profiles')
+      .update({ username })
+      .eq('user_id', state.user.id);
+    if (error) {
+      toast('Could not save your username: ' + error.message);
+      return;
+    }
+    state.user.username = username;
+    route();
+    toast('Username updated.');
+  } catch (error) {
+    toast('Could not save your username: ' + error.message);
+  }
 }
 
 function resetDrop() {
