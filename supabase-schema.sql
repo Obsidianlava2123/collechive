@@ -109,3 +109,86 @@ revoke all on public.profiles, public.collections, public.collection_items, publ
 grant select, insert, update, delete
   on public.profiles, public.collections, public.collection_items, public.worth_history
   to authenticated;
+
+create or replace function public.restore_collechive_data(p_data jsonb)
+returns void
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_collection jsonb;
+  v_item jsonb;
+  v_history jsonb;
+begin
+  if v_user_id is null then
+    raise exception 'Sign in is required to restore a backup.';
+  end if;
+  if jsonb_typeof(p_data->'cols') is distinct from 'array' then
+    raise exception 'Backup collections must be an array.';
+  end if;
+
+  update public.profiles
+  set display_name = coalesce(p_data->>'profile', display_name),
+      currency = coalesce(p_data->>'currency', currency)
+  where user_id = v_user_id;
+
+  delete from public.collections where user_id = v_user_id;
+  delete from public.worth_history where user_id = v_user_id;
+
+  for v_collection in
+    select value from jsonb_array_elements(p_data->'cols')
+  loop
+    insert into public.collections (id, user_id, name, description, cover_data)
+    values (
+      (v_collection->>'id')::uuid,
+      v_user_id,
+      v_collection->>'name',
+      coalesce(v_collection->>'desc', ''),
+      coalesce(v_collection->>'cover', '')
+    );
+
+    for v_item in
+      select value
+      from jsonb_array_elements(coalesce(v_collection->'items', '[]'::jsonb))
+    loop
+      insert into public.collection_items (
+        id, collection_id, user_id, name, category, item_condition,
+        quantity, paid_each, worth_each, notes, added_at
+      )
+      values (
+        (v_item->>'id')::uuid,
+        (v_collection->>'id')::uuid,
+        v_user_id,
+        v_item->>'name',
+        v_item->>'cat',
+        v_item->>'cond',
+        coalesce((v_item->>'qty')::integer, 1),
+        coalesce((v_item->>'paid')::numeric, 0),
+        coalesce((v_item->>'value')::numeric, 0),
+        coalesce(v_item->>'notes', ''),
+        coalesce(
+          to_timestamp((v_item->>'added')::double precision / 1000),
+          now()
+        )
+      );
+    end loop;
+  end loop;
+
+  for v_history in
+    select value
+    from jsonb_array_elements(coalesce(p_data->'history', '[]'::jsonb))
+  loop
+    insert into public.worth_history (id, user_id, recorded_at, total_worth)
+    values (
+      (v_history->>'id')::uuid,
+      v_user_id,
+      to_timestamp((v_history->>'t')::double precision / 1000),
+      (v_history->>'v')::numeric
+    );
+  end loop;
+end;
+$$;
+
+revoke all on function public.restore_collechive_data(jsonb) from public, anon;
+grant execute on function public.restore_collechive_data(jsonb) to authenticated;

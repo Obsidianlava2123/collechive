@@ -2,11 +2,10 @@
 
 /* ---------- Helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
-const KEY = {
-  users: 'collechive:users',
-  session: 'collechive:session',
-  data: (email) => 'collechive:data:' + email,
-};
+const db = window.supabase.createClient(
+  window.COLLECHIVE_SUPABASE_URL,
+  window.COLLECHIVE_SUPABASE_KEY
+);
 const CATS = [
   { id: 'pokemon', name: 'Pokémon', type: 'card' },
   { id: 'yugioh', name: 'Yu-Gi-Oh!', type: 'card' },
@@ -26,7 +25,7 @@ let coverData = '';
 
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2));
+const uid = () => crypto.randomUUID();
 const pad = (n) => String(n).padStart(2, '0');
 const money = (n) => {
   try {
@@ -40,26 +39,6 @@ const allItems = () => state.data.cols.flatMap((c) => c.items);
 const curCol = () => state.data.cols.find((c) => c.id === state.cur);
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 
-const store = {
-  get(key, fallback) {
-    try {
-      const v = localStorage.getItem(key);
-      return v ? JSON.parse(v) : fallback;
-    } catch {
-      return fallback;
-    }
-  },
-  set(key, value) {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-      return true;
-    } catch {
-      toast('Could not save. Browser storage may be full or blocked.');
-      return false;
-    }
-  },
-};
-
 let toastTimer;
 function toast(msg) {
   const t = $('#toast');
@@ -69,49 +48,116 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
-/* ---------- Accounts (demo, stored in this browser only) ---------- */
-async function hashPw(pw, salt) {
-  if (window.crypto && crypto.subtle) {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + pw));
-    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+async function loadAccount(user) {
+  let { data: profile, error } = await db
+    .from('profiles')
+    .select('display_name, currency')
+    .eq('user_id', user.id)
+    .maybeSingle();
+  if (error) throw error;
+
+  if (!profile) {
+    const displayName = String(user.user_metadata?.display_name || user.email || 'My collector profile').slice(0, 40);
+    const result = await db
+      .from('profiles')
+      .insert({ user_id: user.id, display_name: displayName })
+      .select('display_name, currency')
+      .single();
+    if (result.error) throw result.error;
+    profile = result.data;
   }
-  return null; // needs https or localhost
+
+  const [collectionsResult, itemsResult, historyResult] = await Promise.all([
+    db.from('collections')
+      .select('id, name, description, cover_data')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: true }),
+    db.from('collection_items')
+      .select('id, collection_id, name, category, item_condition, quantity, paid_each, worth_each, notes, added_at')
+      .eq('user_id', user.id)
+      .order('added_at', { ascending: true }),
+    db.from('worth_history')
+      .select('id, recorded_at, total_worth')
+      .eq('user_id', user.id)
+      .order('recorded_at', { ascending: false })
+      .limit(200),
+  ]);
+  if (collectionsResult.error) throw collectionsResult.error;
+  if (itemsResult.error) throw itemsResult.error;
+  if (historyResult.error) throw historyResult.error;
+
+  const itemsByCollection = new Map();
+  for (const row of itemsResult.data) {
+    const items = itemsByCollection.get(row.collection_id) || [];
+    items.push({
+      id: row.id,
+      name: row.name,
+      cat: row.category,
+      cond: row.item_condition,
+      qty: row.quantity,
+      paid: Number(row.paid_each),
+      value: Number(row.worth_each),
+      notes: row.notes,
+      added: Date.parse(row.added_at),
+    });
+    itemsByCollection.set(row.collection_id, items);
+  }
+
+  state.user = {
+    id: user.id,
+    email: user.email,
+    name: profile.display_name,
+  };
+  state.data = {
+    profile: profile.display_name,
+    currency: profile.currency,
+    cols: collectionsResult.data.map((row) => ({
+      id: row.id,
+      name: row.name,
+      desc: row.description,
+      cover: row.cover_data,
+      items: itemsByCollection.get(row.id) || [],
+    })),
+    history: historyResult.data.reverse().map((row) => ({
+      id: row.id,
+      t: Date.parse(row.recorded_at),
+      v: Number(row.total_worth),
+    })),
+  };
 }
 
-// Older saves kept one flat list of items. Move it into a first collection.
-function normalize(saved) {
-  const d = Object.assign(blank(), saved || {});
-  if (!Array.isArray(d.cols)) d.cols = [];
-  if (!Array.isArray(d.history)) d.history = [];
-  let migrated = false;
-  if (saved && Array.isArray(saved.items)) {
-    if (saved.items.length) {
-      d.cols.push({ id: uid(), name: 'My items', desc: 'Moved from your earlier list.', cover: '', items: saved.items });
+async function signOut() {
+  try {
+    const { error } = await db.auth.signOut();
+    if (error) {
+      toast('Could not log out: ' + error.message);
+      return;
     }
-    migrated = true;
+    state.user = null;
+    state.data = blank();
+    go('#/');
+  } catch (error) {
+    toast('Could not log out: ' + error.message);
   }
-  delete d.items;
-  return { d, migrated };
 }
 
-function signIn(email, user) {
-  state.user = { email, name: user.name };
-  store.set(KEY.session, email);
-  const { d, migrated } = normalize(store.get(KEY.data(email), null));
-  state.data = d;
-  if (migrated) persist();
-}
-
-function signOut() {
-  state.user = null;
-  state.data = blank();
-  try { localStorage.removeItem(KEY.session); } catch {}
-  go('#/');
-}
-
-function persist() {
-  if (state.user) return store.set(KEY.data(state.user.email), state.data);
-  return false;
+async function saveHistoryEntry(entry) {
+  try {
+    const { error } = await db.from('worth_history').insert({
+      id: entry.id,
+      user_id: state.user.id,
+      recorded_at: new Date(entry.t).toISOString(),
+      total_worth: entry.v,
+    });
+    if (error) {
+      toast('Your change was saved, but its worth history could not be saved: ' + error.message);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    toast('Your change was saved, but its worth history could not be saved: ' + error.message);
+    return false;
+  }
 }
 
 function setAuthMode(mode) {
@@ -146,30 +192,41 @@ $('#authForm').addEventListener('submit', async (e) => {
   const pw = String(fd.get('password'));
   const name = String(fd.get('name') || '').trim();
   const fail = (m) => ($('#authErr').textContent = m);
-  const users = store.get(KEY.users, {});
+  const submit = $('#authSubmit');
+  if (submit.disabled) return;
+  submit.disabled = true;
   try {
     if (mode === 'signup') {
       if (!name) return fail('Enter your name.');
-      if (users[email]) return fail('That email already has an account. Log in instead.');
-      if (pw.length < 6) return fail('Use at least 6 characters for the password.');
-      const salt = uid();
-      const hash = await hashPw(pw, salt);
-      if (!hash) return fail('Accounts need a secure page (https or localhost).');
-      users[email] = { name: name.slice(0, 40), salt, hash };
-      if (!store.set(KEY.users, users)) return;
+      const { data, error } = await db.auth.signUp({
+        email,
+        password: pw,
+        options: { data: { display_name: name.slice(0, 40) } },
+      });
+      if (error) {
+        const message = error.message || 'Could not create your account.';
+        if (message.toLowerCase().includes('email rate limit exceeded')) {
+          return fail('Supabase is temporarily limiting confirmation emails. Wait before retrying; repeated attempts will not help. For ongoing signups, configure custom SMTP in Supabase.');
+        }
+        return fail(message);
+      }
+      if (!data.session) {
+        return fail('Check your email to confirm your account, then log in.');
+      }
+      await loadAccount(data.user);
     } else {
-      const u = users[email];
-      const hash = u ? await hashPw(pw, u.salt) : '';
-      if (u && !hash) return fail('Log in needs a secure page (https or localhost).');
-      if (!u || u.hash !== hash) return fail('Email or password is not correct.');
+      const { data, error } = await db.auth.signInWithPassword({ email, password: pw });
+      if (error) return fail(error.message);
+      await loadAccount(data.user);
     }
-    signIn(email, users[email]);
     f.reset();
     $('#authDialog').close();
     go('#/profile');
     toast(mode === 'signup' ? 'Account created. Start your first collection.' : 'Welcome back, ' + state.user.name + '.');
-  } catch {
-    fail('Something went wrong. Please try again.');
+  } catch (error) {
+    fail(error.message || 'Could not load your account data. Please try again.');
+  } finally {
+    submit.disabled = false;
   }
 });
 
@@ -187,9 +244,11 @@ function totals() {
 function snapshot() {
   const v = totals().worth;
   const h = state.data.history;
-  if (h.length && h[h.length - 1].v === v) return;
-  h.push({ t: Date.now(), v });
+  if (h.length && h[h.length - 1].v === v) return null;
+  const entry = { id: uid(), t: Date.now(), v };
+  h.push(entry);
   if (h.length > 200) h.shift();
+  return entry;
 }
 
 /* ---------- Rendering ---------- */
@@ -391,7 +450,7 @@ $('#cover').addEventListener('change', (e) => {
   r.readAsDataURL(f);
 });
 
-$('#newForm').addEventListener('submit', (e) => {
+$('#newForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
   const name = String(fd.get('name')).trim();
@@ -400,36 +459,88 @@ $('#newForm').addEventListener('submit', (e) => {
     $('#formErr').textContent = 'You already have a collection with that name.';
     return;
   }
-  state.data.cols.push({ id: uid(), name, desc: String(fd.get('desc')).trim(), cover: coverData, items: [] });
-  if (!persist()) { state.data.cols.pop(); return; }
-  flash = `${name} was added.`;
-  go('#/profile');
+  const collection = {
+    id: uid(),
+    name,
+    desc: String(fd.get('desc')).trim(),
+    cover: coverData,
+    items: [],
+  };
+  try {
+    const { error } = await db.from('collections').insert({
+      id: collection.id,
+      user_id: state.user.id,
+      name: collection.name,
+      description: collection.desc,
+      cover_data: collection.cover,
+    });
+    if (error) {
+      $('#formErr').textContent = 'Could not save this collection: ' + error.message;
+      return;
+    }
+    state.data.cols.push(collection);
+    flash = `${name} was added.`;
+    go('#/profile');
+  } catch (error) {
+    $('#formErr').textContent = 'Could not save this collection: ' + error.message;
+  }
 });
 
 $('#editProfile').addEventListener('click', () => {
   const n = prompt('Profile name', state.data.profile);
   if (n && n.trim()) {
-    state.data.profile = n.trim().slice(0, 40);
-    persist();
-    showProfile();
-    toast('Profile updated.');
+    updateProfileName(n.trim().slice(0, 40)).catch((error) =>
+      toast('Could not save your profile: ' + error.message)
+    );
   }
 });
 
-$('#delCol').addEventListener('click', () => {
+async function updateProfileName(name) {
+  try {
+    const { error } = await db.from('profiles')
+      .update({ display_name: name })
+      .eq('user_id', state.user.id);
+    if (error) {
+      toast('Could not save your profile: ' + error.message);
+      return;
+    }
+    state.data.profile = name;
+    state.user.name = name;
+    route();
+    toast('Profile updated.');
+  } catch (error) {
+    toast('Could not save your profile: ' + error.message);
+  }
+}
+
+$('#delCol').addEventListener('click', async () => {
   const c = curCol();
   if (c && confirm('Delete "' + c.name + '" and its ' + c.items.length + ' items?')) {
-    state.data.cols = state.data.cols.filter((x) => x !== c);
-    state.cur = null;
-    snapshot();
-    persist();
-    go('#/profile');
-    toast('Collection deleted.');
+    try {
+      const { error } = await db.from('collections')
+        .delete()
+        .eq('id', c.id)
+        .eq('user_id', state.user.id);
+      if (error) {
+        toast('Could not delete this collection: ' + error.message);
+        return;
+      }
+      state.data.cols = state.data.cols.filter((x) => x !== c);
+      state.cur = null;
+      const entry = snapshot();
+      const historySaved = !entry || await saveHistoryEntry(entry);
+      go('#/profile');
+      if (historySaved) toast('Collection deleted.');
+    } catch (error) {
+      toast('Could not delete this collection: ' + error.message);
+    }
   }
 });
 
 $('#cols').addEventListener('click', (e) => {
-  if (e.target.closest('[data-act="sample"]')) loadSamples();
+  if (e.target.closest('[data-act="sample"]')) {
+    loadSamples().catch((error) => toast('Could not add sample collections: ' + error.message));
+  }
 });
 
 /* ---------- Items ---------- */
@@ -447,7 +558,7 @@ function openItem(id) {
   $('#itemDialog').showModal();
 }
 
-$('#itemForm').addEventListener('submit', (e) => {
+$('#itemForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
   const fd = new FormData(f);
@@ -467,13 +578,38 @@ $('#itemForm').addEventListener('submit', (e) => {
     notes: String(fd.get('notes')).trim().slice(0, 200),
     added: old ? old.added : Date.now(),
   };
+  const row = {
+    id: item.id,
+    collection_id: col.id,
+    user_id: state.user.id,
+    name: item.name,
+    category: item.cat,
+    item_condition: item.cond,
+    quantity: item.qty,
+    paid_each: item.paid,
+    worth_each: item.value,
+    notes: item.notes,
+    added_at: new Date(item.added).toISOString(),
+  };
+  try {
+    const result = old
+      ? await db.from('collection_items').update(row).eq('id', item.id).eq('user_id', state.user.id)
+      : await db.from('collection_items').insert(row);
+    if (result.error) {
+      toast('Could not save this item: ' + result.error.message);
+      return;
+    }
+  } catch (error) {
+    toast('Could not save this item: ' + error.message);
+    return;
+  }
   if (old) col.items[col.items.indexOf(old)] = item;
   else col.items.push(item);
-  snapshot();
-  persist();
+  const entry = snapshot();
+  const historySaved = !entry || await saveHistoryEntry(entry);
   $('#itemDialog').close();
   showDetail(state.cur);
-  toast(old ? 'Item updated.' : 'Item added.');
+  if (historySaved) toast(old ? 'Item updated.' : 'Item added.');
 });
 
 $('#items').addEventListener('click', (e) => {
@@ -487,21 +623,38 @@ $('#items').addEventListener('click', (e) => {
     const col = curCol();
     const it = col && col.items.find((i) => i.id === id);
     if (it && confirm('Delete "' + it.name + '"?')) {
-      col.items = col.items.filter((i) => i.id !== id);
-      snapshot();
-      persist();
-      showDetail(state.cur);
-      toast('Item deleted.');
+      deleteItem(col, it).catch((error) => toast('Could not delete this item: ' + error.message));
     }
   }
 });
 
+async function deleteItem(col, item) {
+    try {
+      const { error } = await db.from('collection_items')
+        .delete()
+        .eq('id', item.id)
+        .eq('user_id', state.user.id);
+      if (error) {
+        toast('Could not delete this item: ' + error.message);
+        return;
+      }
+    } catch (error) {
+      toast('Could not delete this item: ' + error.message);
+    return;
+  }
+  col.items = col.items.filter((i) => i !== item);
+  const entry = snapshot();
+    const historySaved = !entry || await saveHistoryEntry(entry);
+  showDetail(state.cur);
+    if (historySaved) toast('Item deleted.');
+}
+
 /* ---------- Samples, export & import ---------- */
-function loadSamples() {
+async function loadSamples() {
   const mk = (name, cat, cond, paid, value) => ({
     id: uid(), name, cat, cond, qty: 1, paid, value, notes: 'Sample item. Edit or delete me.', added: Date.now(),
   });
-  state.data.cols.push(
+  const samples = [
     {
       id: uid(), name: 'Trading cards', desc: 'Illustrated favorites from the binder.', cover: '',
       items: [
@@ -514,11 +667,48 @@ function loadSamples() {
       id: uid(), name: 'Die-cast cars', desc: 'Pocket-sized classics.', cover: '',
       items: [mk('Ferrari F40', 'hotwheels', 'Mint', 8, 25), mk('Toyota Supra', 'tomica', 'Excellent', 15, 24)],
     }
-  );
-  snapshot();
-  persist();
+  ];
+  const collectionRows = samples.map((c) => ({
+    id: c.id,
+    user_id: state.user.id,
+    name: c.name,
+    description: c.desc,
+    cover_data: c.cover,
+  }));
+  const { error: collectionError } = await db.from('collections').insert(collectionRows);
+  if (collectionError) {
+    toast('Could not add sample collections: ' + collectionError.message);
+    return;
+  }
+  const itemRows = samples.flatMap((c) => c.items.map((i) => ({
+    id: i.id,
+    collection_id: c.id,
+    user_id: state.user.id,
+    name: i.name,
+    category: i.cat,
+    item_condition: i.cond,
+    quantity: i.qty,
+    paid_each: i.paid,
+    worth_each: i.value,
+    notes: i.notes,
+    added_at: new Date(i.added).toISOString(),
+  })));
+  const { error: itemError } = await db.from('collection_items').insert(itemRows);
+  if (itemError) {
+    const { error: rollbackError } = await db.from('collections')
+      .delete()
+      .eq('user_id', state.user.id)
+      .in('id', samples.map((c) => c.id));
+    toast(rollbackError
+      ? 'Could not add sample items: ' + itemError.message + '. Cleanup also failed: ' + rollbackError.message
+      : 'Could not add sample items: ' + itemError.message);
+    return;
+  }
+  state.data.cols.push(...samples);
+  const entry = snapshot();
+  const historySaved = !entry || await saveHistoryEntry(entry);
   showProfile();
-  toast('Sample collections added. Edit the values to match yours.');
+  if (historySaved) toast('Sample collections added. Edit the values to match yours.');
 }
 
 function download(filename, text, type) {
@@ -565,7 +755,8 @@ function cleanItem(r) {
 
 function importBackup(file) {
   const reader = new FileReader();
-  reader.onload = () => {
+  reader.onload = async () => {
+    let restored;
     try {
       const p = JSON.parse(reader.result);
       let cols;
@@ -587,21 +778,45 @@ function importBackup(file) {
         cols = [{ id: uid(), name: 'Imported items', desc: '', cover: '', items: arr.slice(0, 5000).map(cleanItem).filter(Boolean) }];
       }
       if (!confirm('Restoring replaces your current collections. Continue?')) return;
-      state.data.cols = cols;
-      if (p && CURRENCIES.includes(p.currency)) state.data.currency = p.currency;
-      if (p && typeof p.profile === 'string' && p.profile.trim()) state.data.profile = p.profile.slice(0, 40);
+      restored = {
+        profile: p && typeof p.profile === 'string' && p.profile.trim()
+          ? p.profile.slice(0, 40)
+          : state.data.profile,
+        currency: p && CURRENCIES.includes(p.currency) ? p.currency : state.data.currency,
+        cols,
+        history: [],
+      };
       if (p && Array.isArray(p.history)) {
-        state.data.history = p.history
+        restored.history = p.history
           .filter((h) => h && Number.isFinite(h.t) && Number.isFinite(h.v))
           .slice(-200)
-          .map((h) => ({ t: h.t, v: h.v }));
+          .map((h) => ({ id: uid(), t: h.t, v: h.v }));
       }
-      snapshot();
-      persist();
-      showDash();
-      toast('Backup restored.');
     } catch {
       toast('That file is not a valid Collechive backup.');
+      return;
+    }
+
+    try {
+      const { error } = await db.rpc('restore_collechive_data', {
+        p_data: {
+          profile: restored.profile,
+          currency: restored.currency,
+          cols: restored.cols,
+          history: restored.history,
+        },
+      });
+      if (error) {
+        toast('Could not restore this backup: ' + error.message);
+        return;
+      }
+      state.data = restored;
+      const entry = snapshot();
+      const historySaved = !entry || await saveHistoryEntry(entry);
+      showDash();
+      if (historySaved) toast('Backup restored.');
+    } catch (error) {
+      toast('Could not restore this backup: ' + error.message);
     }
   };
   reader.readAsText(file);
@@ -614,17 +829,17 @@ function fillSelect(sel, options, withAll) {
     options.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
 }
 
-function init() {
+async function init() {
   fillSelect($('#fCat'), CATS.map((c) => [c.id, c.name]), true);
   fillSelect($('#itemCat'), CATS.map((c) => [c.id, c.name]));
   fillSelect($('#itemCond'), CONDITIONS.map((c) => [c, c]));
   $('#itemCond').value = 'Near mint';
   fillSelect($('#currency'), CURRENCIES.map((c) => [c, c]));
 
-  $('#nav').addEventListener('click', (e) => {
+  $('#nav').addEventListener('click', async (e) => {
     const b = e.target.closest('[data-nav]');
     if (!b) return;
-    if (b.dataset.nav === 'logout') signOut();
+    if (b.dataset.nav === 'logout') await signOut();
     else openAuth('login');
   });
   $('#ctaMain').addEventListener('click', () => {
@@ -641,10 +856,24 @@ function init() {
   $('#q').addEventListener('input', (e) => { state.q = e.target.value; renderItems(); });
   $('#fCat').addEventListener('change', (e) => { state.cat = e.target.value; renderItems(); });
   $('#fSort').addEventListener('change', (e) => { state.sort = e.target.value; renderItems(); });
-  $('#currency').addEventListener('change', (e) => {
-    state.data.currency = e.target.value;
-    persist();
-    showDash();
+  $('#currency').addEventListener('change', async (e) => {
+    const previous = state.data.currency;
+    const currency = e.target.value;
+    try {
+      const { error } = await db.from('profiles')
+        .update({ currency })
+        .eq('user_id', state.user.id);
+      if (error) {
+        e.target.value = previous;
+        toast('Could not save your currency: ' + error.message);
+        return;
+      }
+      state.data.currency = currency;
+      showDash();
+    } catch (error) {
+      e.target.value = previous;
+      toast('Could not save your currency: ' + error.message);
+    }
   });
 
   $('#expCsv').addEventListener('click', exportCsv);
@@ -661,11 +890,20 @@ function init() {
     e.target.value = '';
   });
 
-  // Restore a saved session
-  const email = store.get(KEY.session, null);
-  const users = store.get(KEY.users, {});
-  if (email && users[email]) signIn(email, users[email]);
+  const { data, error } = await db.auth.getSession();
+  if (error) {
+    toast('Could not restore your sign-in: ' + error.message);
+  } else if (data.session) {
+    try {
+      await loadAccount(data.session.user);
+    } catch (loadError) {
+      toast('Could not load your account data: ' + loadError.message);
+    }
+  }
   route();
 }
 
-init();
+init().catch((error) => {
+  toast('Could not initialize the app: ' + error.message);
+  route();
+});
