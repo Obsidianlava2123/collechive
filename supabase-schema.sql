@@ -181,6 +181,7 @@ revoke all on public.profiles, public.collections, public.collection_items, publ
 grant select, insert, update, delete
   on public.profiles, public.collections, public.collection_items, public.worth_history
   to authenticated;
+grant select on public.profiles to service_role;
 
 create or replace function public.restore_collechive_data(p_data jsonb)
 returns void
